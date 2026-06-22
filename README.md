@@ -1,5 +1,7 @@
 # sml-http2
 
+[![CI](https://github.com/sjqtentacles/sml-http2/actions/workflows/ci.yml/badge.svg)](https://github.com/sjqtentacles/sml-http2/actions)
+
 Pure [Standard ML](https://en.wikipedia.org/wiki/Standard_ML) implementation of
 **HTTP/2 framing** and **HPACK header compression** — with **zero
 dependencies**. Builds and tests cleanly under both
