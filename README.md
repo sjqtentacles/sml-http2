@@ -128,6 +128,7 @@ sig
                   | SizeUpdate of int
     val newContext         : unit -> context
     val newContextWithSize : int -> context
+    val setLimit           : context * int -> context
     val encode : context -> stringStyle -> (string * string) list
                  -> context * Word8Vector.vector
     val decode : context -> Word8Vector.vector
@@ -158,8 +159,13 @@ end
 ```
 
 `Hpack.decode` raises `Hpack` on malformed input (bad table index, truncated
-literal, invalid Huffman padding). `Frame.decode` raises `Frame` on a truncated
-header or a payload whose size disagrees with the declared 24-bit length.
+literal, invalid Huffman padding, an integer above 2^31-1, or a dynamic table
+size update that is late or above the context's limit). That limit is the size
+the context was created with; use `setLimit` when a new
+`SETTINGS_HEADER_TABLE_SIZE` takes effect. `Frame.decode` raises `Frame` on a
+truncated header or a payload whose size disagrees with the declared 24-bit
+length. The encoders raise the same exceptions on arguments that do not fit the
+wire format.
 
 ## Example
 
@@ -224,7 +230,7 @@ make test        # MLton
 make test-poly   # Poly/ML
 ```
 
-Both compilers report `129 passed, 0 failed`.
+Both compilers report `164 passed, 0 failed`.
 
 ## License
 
