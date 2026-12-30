@@ -46,6 +46,14 @@ struct
     fun encode ({ typ, flags, streamId, payload } : frame) =
       let
         val len = Word8Vector.length payload
+        val () = if len > 16777215 then raise Frame "payload too long" else ()
+        val () = if streamId < 0 orelse streamId > 2147483647
+                 then raise Frame "stream id out of range" else ()
+        val () = case typ of
+                     UNKNOWN k => if k < 0 orelse k > 255
+                                  then raise Frame "frame type out of range"
+                                  else ()
+                   | _ => ()
         val sid = Word.fromInt streamId
         fun sidByte shift =
           Word8.fromInt (Word.toInt
@@ -239,9 +247,16 @@ struct
       , (0x3fffffff,30) ]   (* index 256 = EOS *)
 
     (* ---- integer representation (§5.1) ---- *)
+    (* 2^prefixBits - 1, for a legal prefix of 1 to 8 bits *)
+    fun prefixMax prefixBits =
+      if prefixBits < 1 orelse prefixBits > 8
+      then raise Hpack "integer prefix out of range"
+      else Word.toInt (Word.<< (0w1, Word.fromInt prefixBits)) - 1
+
     fun encodeInteger prefixBits value =
       let
-        val maxp = Word.toInt (Word.<< (0w1, Word.fromInt prefixBits)) - 1
+        val maxp = prefixMax prefixBits
+        val () = if value < 0 then raise Hpack "negative integer" else ()
       in
         if value < maxp then Word8Vector.fromList [Word8.fromInt value]
         else
@@ -254,9 +269,11 @@ struct
           end
       end
 
+    (* Values are capped at 2^31 - 1 and at five continuation octets (all
+       that such a value can need), so the arithmetic fits a 32-bit int. *)
     fun decodeInteger prefixBits bytes start =
       let
-        val maxp = Word.toInt (Word.<< (0w1, Word.fromInt prefixBits)) - 1
+        val maxp = prefixMax prefixBits
         fun bv i = Word8.toInt (Word8Vector.sub (bytes, i))
                    handle Subscript => raise Hpack "integer truncated"
         val b0 = Int.rem (bv start, maxp + 1)
@@ -264,11 +281,16 @@ struct
         if b0 < maxp then (b0, start + 1)
         else
           let
+            fun tooLarge () = raise Hpack "integer too large"
             fun loop (i, m, acc) =
               let val b = bv i
-                  val acc = acc + (b mod 128) * m
-              in if b >= 128 then loop (i + 1, m * 128, acc)
-                 else (acc, i + 1)
+                  val d = b mod 128
+                  val () = if d > (2147483647 - acc) div m then tooLarge ()
+                           else ()
+                  val acc = acc + d * m
+              in if b < 128 then (acc, i + 1)
+                 else if m >= 268435456 then tooLarge ()   (* 128^4 *)
+                 else loop (i + 1, m * 128, acc)
               end
           in loop (start + 1, 1, maxp) end
       end
@@ -290,13 +312,19 @@ struct
               nbits := sh;
               acc := Word.andb (!acc, lowMask sh)
             end
+        (* Up to 7 bits are pending between calls, so a long code goes in two
+           parts: at most 7 + 16 bits are ever held, whatever the word size. *)
+        fun addBits (code, len) =
+          if len > 16 then
+            ( addBits (Word.>> (code, 0w16), len - 16);
+              addBits (Word.andb (code, 0wxffff), 16) )
+          else
+            ( acc := Word.orb (Word.<< (!acc, Word.fromInt len), code);
+              nbits := !nbits + len;
+              flush () )
         fun addSym sym =
           let val (code, len) = Vector.sub (huffTable, sym)
-          in
-            acc := Word.orb (Word.<< (!acc, Word.fromInt len), Word.fromInt code);
-            nbits := !nbits + len;
-            flush ()
-          end
+          in addBits (Word.fromInt code, len) end
         val () = List.app (fn c => addSym (Char.ord c)) (String.explode s)
         val () =
           if !nbits > 0 then
@@ -354,10 +382,16 @@ struct
       in String.implode (List.rev (!out)) end
 
     (* ---- context: dynamic table + size accounting ---- *)
-    type context = { dyn : (string * string) list, size : int, maxSize : int }
+    (* [limit] is the protocol's cap on [maxSize] (§4.2), which a decoded
+       size update may not exceed *)
+    type context = { dyn : (string * string) list, size : int, maxSize : int,
+                     limit : int }
 
-    fun newContext () = { dyn = [], size = 0, maxSize = 4096 }
-    fun newContextWithSize m = { dyn = [], size = 0, maxSize = m }
+    fun newContextWithSize m = { dyn = [], size = 0, maxSize = m, limit = m }
+    fun newContext () = newContextWithSize 4096
+    fun setLimit ({ dyn, size, maxSize, ... } : context, m) : context =
+      if m < 0 then raise Hpack "negative table size limit"
+      else { dyn = dyn, size = size, maxSize = maxSize, limit = m }
     fun maxSize ({ maxSize, ... } : context) = maxSize
     fun size ({ size, ... } : context) = size
     fun entries ({ dyn, ... } : context) = dyn
@@ -379,7 +413,7 @@ struct
         | last :: restRev =>
             (List.rev restRev, size - entrySize last)
 
-    fun addDynamic ({ dyn, size, maxSize } : context, n, v) =
+    fun addDynamic ({ dyn, size, maxSize, limit } : context, n, v) =
       let
         val es = entrySize (n, v)
         fun evict (dyn, size) =
@@ -387,20 +421,21 @@ struct
           else (case dyn of [] => ([], 0)
                           | _ => evict (dropOldest (dyn, size)))
       in
-        if es > maxSize then { dyn = [], size = 0, maxSize = maxSize }
+        if es > maxSize then { dyn = [], size = 0, maxSize = maxSize, limit = limit }
         else
           let val (dyn', size') = evict (dyn, size)
-          in { dyn = (n, v) :: dyn', size = size' + es, maxSize = maxSize } end
+          in { dyn = (n, v) :: dyn', size = size' + es, maxSize = maxSize,
+               limit = limit } end
       end
 
-    fun setMaxSize ({ dyn, size, maxSize = _ } : context, m) =
+    fun setMaxSize ({ dyn, size, maxSize = _, limit } : context, m) =
       let
         fun shrink (dyn, size) =
           if size <= m then (dyn, size)
           else (case dyn of [] => ([], 0)
                           | _ => shrink (dropOldest (dyn, size)))
         val (dyn', size') = shrink (dyn, size)
-      in { dyn = dyn', size = size', maxSize = m } end
+      in { dyn = dyn', size = size', maxSize = m, limit = limit } end
 
     (* ---- table search for the encoder ---- *)
     fun findFull ({ dyn, ... } : context, n, v) =
@@ -466,7 +501,8 @@ struct
 
     fun encodeRepr ctx repr =
       case repr of
-          Indexed idx =>
+          Indexed 0 => raise Hpack "index 0"
+        | Indexed idx =>
             (ctx, orFirst (0wx80, encodeInteger 7 idx))
         | LitIndexed (nr, v, st) =>
             encodeLiteral (ctx, 0wx40, 6, true, nr, v, st)
@@ -506,8 +542,8 @@ struct
             val first = bv i handle Subscript => raise Hpack "string truncated"
             val huff = first >= 128
             val (len, i2) = decodeInteger 7 bytes i
+            val () = if len > n - i2 then raise Hpack "string truncated" else ()
             val endi = i2 + len
-            val () = if endi > n then raise Hpack "string truncated" else ()
             val slice =
               Word8VectorSlice.vector (Word8VectorSlice.slice (bytes, i2, SOME len))
           in (if huff then huffmanDecode slice else Byte.bytesToString slice, endi)
@@ -520,7 +556,9 @@ struct
               else (#1 (lookupEntry (ctx, idx)), i2)
             val (value, i4) = readString i3
           in (name, value, i4) end
-        fun loop (ctx, i, acc) =
+        (* [start] holds until the first field: size updates may only come
+           before it (§4.2) *)
+        fun loop (ctx, i, start, acc) =
           if i >= n then (ctx, List.rev acc)
           else
             let val b = bv i in
@@ -528,20 +566,25 @@ struct
                 let
                   val (idx, i2) = decodeInteger 7 bytes i
                   val () = if idx = 0 then raise Hpack "index 0" else ()
-                in loop (ctx, i2, lookupEntry (ctx, idx) :: acc) end
+                in loop (ctx, i2, false, lookupEntry (ctx, idx) :: acc) end
               else if b >= 64 then                (* §6.2.1 literal incremental *)
                 let
                   val (nm, vl, i2) = readNameValue (ctx, 6, i)
-                in loop (addDynamic (ctx, nm, vl), i2, (nm, vl) :: acc) end
+                in loop (addDynamic (ctx, nm, vl), i2, false, (nm, vl) :: acc) end
               else if b >= 32 then                (* §6.3 size update *)
-                let val (m, i2) = decodeInteger 5 bytes i
-                in loop (setMaxSize (ctx, m), i2, acc) end
+                let
+                  val () = if start then ()
+                           else raise Hpack "size update after a header field"
+                  val (m, i2) = decodeInteger 5 bytes i
+                  val () = if m > #limit ctx
+                           then raise Hpack "size update above the limit" else ()
+                in loop (setMaxSize (ctx, m), i2, true, acc) end
               else                                (* §6.2.2 / §6.2.3 no add *)
                 let
                   val (nm, vl, i2) = readNameValue (ctx, 4, i)
-                in loop (ctx, i2, (nm, vl) :: acc) end
+                in loop (ctx, i2, false, (nm, vl) :: acc) end
             end
-      in loop (ctx, 0, []) end
+      in loop (ctx, 0, true, []) end
   end
 
   (* ================================================================== *)
@@ -643,14 +686,29 @@ struct
         | SendPushPromise (_, p) => p
         | RecvPushPromise (_, p) => p
 
+    (* PUSH_PROMISE travels on an existing stream, which must be one the
+       server may still send on (RFC 9113 §6.6) *)
+    fun carrierOk (c, ev) =
+      case ev of
+          SendPushPromise (s, _) =>
+            (case streamState c s of
+                 Open => true | HalfClosedRemote => true | _ => false)
+        | RecvPushPromise (s, _) =>
+            (case streamState c s of
+                 Open => true | HalfClosedLocal => true | _ => false)
+        | _ => true
+
     fun step (c, ev) =
       let
         val sid = eventStream ev
         val cur = streamState c sid
       in
-        case transition (cur, ev) of
-            ToState st => (setState (c, sid, st), [StateChanged (sid, st)])
-          | Err msg => (c, [ProtocolError msg])
+        if not (carrierOk (c, ev))
+        then (c, [ProtocolError "PUSH_PROMISE on a stream in an invalid state"])
+        else
+          case transition (cur, ev) of
+              ToState st => (setState (c, sid, st), [StateChanged (sid, st)])
+            | Err msg => (c, [ProtocolError msg])
       end
   end
 

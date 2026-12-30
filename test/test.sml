@@ -106,6 +106,43 @@ struct
            "https://www.example.com", "!#$%&'()*+,-./:;<=>?@[]^_`{|}~",
            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
 
+      (* 'z' is 1111011 (7 bits), LF is 0x3ffffffc in 30: 37 bits at once *)
+      val () = checkBytes "huffman encode z LF"
+                 (hex "f7ff ffff e7", H.huffmanEncode "z\n")
+      val () = checkString "huffman decode z LF"
+                 ("z\n", H.huffmanDecode (hex "f7ff ffff e7"))
+      fun pairOk i =
+        let val s = String.implode [Char.chr (i div 256), Char.chr (i mod 256)]
+        in H.huffmanDecode (H.huffmanEncode s) = s handle H.Hpack _ => false end
+      fun badPairs (i, n) =
+        if i = 65536 then n else badPairs (i + 1, if pairOk i then n else n + 1)
+      val () = checkInt "huffman octet pairs that do not round-trip"
+                 (0, badPairs (0, 0))
+
+      (* ===== argument and range checks ===== *)
+      val () = section "hpack integer and index limits"
+      fun raisesHpack name f =
+        check name ((ignore (f ()); false) handle H.Hpack _ => true | _ => false)
+      val () = checkPair "decode 2^31-1"
+                 (2147483647, 6) (H.decodeInteger 5 (hex "1f e0 ff ff ff 07") 0)
+      val () = raisesHpack "decode 2^31"
+                 (fn () => H.decodeInteger 5 (hex "1f e1 ff ff ff 07") 0)
+      val () = checkPair "decode five continuation octets"
+                 (31, 6) (H.decodeInteger 5 (hex "1f 80 80 80 80 00") 0)
+      val () = raisesHpack "decode six continuation octets"
+                 (fn () => H.decodeInteger 5 (hex "1f 80 80 80 80 80 00") 0)
+      val () = raisesHpack "string length near 2^31"
+                 (fn () => H.decode (H.newContext ()) (hex "40 7f 80 ff ff ff 07"))
+      val () = raisesHpack "encode negative" (fn () => H.encodeInteger 5 ~1)
+      val () = raisesHpack "encode prefix 0" (fn () => H.encodeInteger 0 3)
+      val () = raisesHpack "encode prefix 9" (fn () => H.encodeInteger 9 300)
+      val () = raisesHpack "decode prefix ~1"
+                 (fn () => H.decodeInteger ~1 (hex "01") 0)
+      val () = raisesHpack "encode index 0"
+                 (fn () => H.encodeRepr (H.newContext ()) (H.Indexed 0))
+      val () = raisesHpack "encode negative size update"
+                 (fn () => H.encodeRepr (H.newContext ()) (H.SizeUpdate ~1))
+
       (* ===== HPACK header-field representations (RFC 7541 §C.2) ===== *)
       val () = section "hpack representations (C.2)"
 
@@ -309,6 +346,25 @@ struct
       val () = checkInt "size update 0 evicts all" (0, H.size ctxEvict)
       val () = checkInt "max size lowered to 0" (0, H.maxSize ctxEvict)
 
+      (* only before the first field, and only up to the limit *)
+      val () = raisesHpack "size update after a field"
+                 (fn () => H.decode (H.newContext ()) (hex "82 20"))
+      val (ctxTwo, hsTwo) = H.decode (H.newContext ()) (hex "20 3f e1 1f 82")
+      val () = checkHdrs "two leading size updates" ([(":method", "GET")], hsTwo)
+      val () = checkInt "last size update wins" (4096, H.maxSize ctxTwo)
+      val () = raisesHpack "size update 4097 above the limit"
+                 (fn () => H.decode (H.newContext ()) (hex "3f e2 1f"))
+      val (ctxUp, _) = H.decode (H.setLimit (H.newContext (), 16384))
+                                (hex "3f e1 7f")
+      val () = checkInt "raised limit admits 16384" (16384, H.maxSize ctxUp)
+      val () = checkInt "setLimit keeps the current size"
+                 (4096, H.maxSize (H.setLimit (H.newContext (), 100)))
+      val () = raisesHpack "lowered limit"
+                 (fn () => H.decode (H.setLimit (ctxTwo, 100)) (hex "3f 46"))
+      val (ctxLow, _) = H.decode ctxTwo (hex "20 82")
+      val (ctxBack, _) = H.decode ctxLow (hex "3f e1 1f")
+      val () = checkInt "size may return to the limit" (4096, H.maxSize ctxBack)
+
       (* ===== HTTP/2 frame codec (RFC 7540 §4.1) ===== *)
       val () = section "frame codec (RFC 7540 4.1)"
       (* a PING frame: type 6, length 8 payload, stream 0 *)
@@ -358,6 +414,19 @@ struct
       val () = checkRaises "decode wrong length"
                  (fn () => F.decode (hex "0000 0806 0000 0000 00 01")) (* claims 8, has 1 *)
 
+      fun raisesFrame name (typ, sid, len) =
+        check name
+          ((ignore (F.encode { typ = typ, flags = 0w0, streamId = sid,
+                               payload = Word8Vector.tabulate (len, fn _ => 0w0) });
+            false) handle F.Frame _ => true | _ => false)
+      val () = raisesFrame "encode type 256" (F.UNKNOWN 256, 1, 0)
+      val () = raisesFrame "encode type ~1" (F.UNKNOWN ~1, 1, 0)
+      val () = frameRoundTrip "type 255"
+                 { typ = F.UNKNOWN 255, flags = 0w0, streamId = 0,
+                   payload = bytes [] }
+      val () = raisesFrame "encode negative stream" (F.DATA, ~1, 0)
+      val () = raisesFrame "encode payload of 2^24 octets" (F.DATA, 1, 16777216)
+
       (* ===== Conn stream state machine (RFC 7540 §5.1) ===== *)
       val () = section "conn state machine (RFC 7540 5.1)"
       fun stateOf c s = C.streamState c s
@@ -388,15 +457,35 @@ struct
       val () = check "recv RST_STREAM -> closed" (stateOf cnB2 5 = C.Closed)
 
       (* PUSH_PROMISE reserves the promised stream *)
-      val (cnC, _) = C.step (C.newConn, C.RecvPushPromise (1, 2))
+      val (cnC0, _) = C.step (C.newConn, C.SendHeaders (1, true))
+      val (cnC, _) = C.step (cnC0, C.RecvPushPromise (1, 2))
       val () = check "recv PUSH_PROMISE -> reserved(remote)"
                  (stateOf cnC 2 = C.ReservedRemote)
       val (cnC2, _) = C.step (cnC, C.RecvHeaders (2, false))
       val () = check "reserved(remote) recv HEADERS -> half-closed(local)"
                  (stateOf cnC2 2 = C.HalfClosedLocal)
-      val (cnD, _) = C.step (C.newConn, C.SendPushPromise (1, 4))
+      val (cnD0, _) = C.step (C.newConn, C.RecvHeaders (1, true))
+      val (cnD, _) = C.step (cnD0, C.SendPushPromise (1, 4))
       val () = check "send PUSH_PROMISE -> reserved(local)"
                  (stateOf cnD 4 = C.ReservedLocal)
+
+      (* ... and needs a live stream to travel on (RFC 9113 §6.6) *)
+      fun refused name (c, ev, promised) =
+        check name
+          (case C.step (c, ev) of
+               (c', [C.ProtocolError _]) => stateOf c' promised = C.Idle
+             | _ => false)
+      val () = refused "recv PUSH_PROMISE on idle stream"
+                 (C.newConn, C.RecvPushPromise (1, 2), 2)
+      val () = refused "send PUSH_PROMISE on idle stream"
+                 (C.newConn, C.SendPushPromise (1, 2), 2)
+      val () = refused "recv PUSH_PROMISE on half-closed(remote)"
+                 (cnD0, C.RecvPushPromise (1, 2), 2)
+      val () = refused "send PUSH_PROMISE on half-closed(local)"
+                 (cnC0, C.SendPushPromise (1, 2), 2)
+      val () = check "recv PUSH_PROMISE on open stream"
+                 (stateOf (#1 (C.step (cnB, C.RecvPushPromise (5, 6)))) 6
+                  = C.ReservedRemote)
 
       (* illegal transition reports a protocol error and leaves state *)
       val (cnE, actsE) = C.step (C.newConn, C.RecvData (9, false))

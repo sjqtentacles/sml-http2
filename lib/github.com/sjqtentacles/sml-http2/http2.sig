@@ -35,7 +35,8 @@ sig
                  , streamId : int           (* 31-bit, reserved bit dropped *)
                  , payload : Word8Vector.vector }
 
-    (* Raised on truncated/over-long frame data. *)
+    (* Raised on truncated/over-long frame data, and by [encode] on a field
+       that does not fit the wire format. *)
     exception Frame of string
 
     val typeToInt   : frameType -> int
@@ -50,7 +51,10 @@ sig
     val hasFlag        : Word8.word * Word8.word -> bool
 
     (* Serialize / parse exactly one frame.  [decode] requires the vector
-       to be exactly 9 + declaredLength octets. *)
+       to be exactly 9 + declaredLength octets.  [encode] raises [Frame]
+       unless the payload is shorter than 2^24 octets, [streamId] is in
+       0..2^31-1 and the code of an [UNKNOWN] type is in 0..255 (codes 0-9
+       decode as the named constructors). *)
     val encode : frame -> Word8Vector.vector
     val decode : Word8Vector.vector -> frame
   end
@@ -85,9 +89,13 @@ sig
 
     (* New contexts.  [newContext] uses the protocol default max dynamic
        table size of 4096 octets; [newContextWithSize] sets it explicitly
-       (e.g. 256 for the RFC response examples). *)
+       (e.g. 256 for the RFC response examples).  The size is also the limit
+       that [decode] holds the peer's size updates to; [setLimit] changes that
+       limit alone, for when a new SETTINGS_HEADER_TABLE_SIZE takes effect
+       (§4.2).  It raises [Hpack] on a negative limit. *)
     val newContext         : unit -> context
     val newContextWithSize : int -> context
+    val setLimit           : context * int -> context
 
     (* Dynamic-table inspection (most-recent entry first). *)
     val maxSize : context -> int
@@ -99,7 +107,10 @@ sig
     val staticEntry  : int -> string * string
 
     (* Integer representation (§5.1): [encodeInteger prefixBits value] and
-       [decodeInteger prefixBits bytes start] -> (value, nextIndex). *)
+       [decodeInteger prefixBits bytes start] -> (value, nextIndex).
+       [prefixBits] must be in 1..8 and [value] non-negative.  Decoding is
+       limited to values up to 2^31-1 in at most five continuation octets.
+       Anything else raises [Hpack]. *)
     val encodeInteger : int -> int -> Word8Vector.vector
     val decodeInteger : int -> Word8Vector.vector -> int -> int * int
 
@@ -108,7 +119,8 @@ sig
     val huffmanDecode : Word8Vector.vector -> string
 
     (* Encode one representation against a context, returning the updated
-       context (LitIndexed and SizeUpdate mutate the dynamic table). *)
+       context (LitIndexed and SizeUpdate mutate the dynamic table).
+       Raises [Hpack] on index 0 or a negative index or size. *)
     val encodeRepr : context -> repr -> context * Word8Vector.vector
 
     (* Encode a whole header list.  The default strategy mirrors the RFC
@@ -120,7 +132,8 @@ sig
                  -> context * Word8Vector.vector
 
     (* Decode a header block, returning the emitted header list (in order)
-       and the updated context. *)
+       and the updated context.  A size update after the first header field,
+       or above the context's limit, raises [Hpack] (§4.2, §6.3). *)
     val decode : context -> Word8Vector.vector
                  -> context * (string * string) list
   end
@@ -141,7 +154,9 @@ sig
       | Closed
 
     (* Events that drive transitions.  Each carries the stream id it acts
-       on; PUSH_PROMISE additionally names the promised stream. *)
+       on; PUSH_PROMISE additionally names the promised stream.  It may be
+       sent on a stream that is open or half-closed(remote), and received on
+       one that is open or half-closed(local) (RFC 9113 §6.6). *)
     datatype event =
         SendHeaders of int * bool        (* (streamId, endStream) *)
       | RecvHeaders of int * bool
